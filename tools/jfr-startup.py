@@ -5,20 +5,25 @@ Usage:
   tools/jfr-startup.py /tmp/startup.jfr
   tools/jfr-startup.py /tmp/startup.jfr --thread main --leaf 10
   tools/jfr-startup.py /tmp/startup.jfr --classes
-  tools/jfr-startup.py /tmp/startup.jfr --period 5 --timeline 0
+  tools/jfr-startup.py /tmp/startup.jfr --timeline 0
 
 Record with tools/startup.jfc; the exact JVM arguments are in tools/README.md. The tool reads the
 text output of `jfr print`, so the `jfr` binary from the same JDK must be on PATH or under
 JAVA_HOME.
 
-Two samplers feed it and they do not overlap: jdk.ExecutionSample fires while a thread is in Java
-code (and still reports the thread's state when it is not runnable), jdk.NativeMethodSample fires
-while it is inside a native method. With a fixed period, `samples * period` approximates the time
-spent in whatever the sample says.
+Three sources are combined, and they answer different questions:
 
-The report is cut at the first main-loop sample: everything before that is startup. Time after
-the main loop began is summarised on one line and not broken down, because a recording that runs
-until the game is closed would otherwise be dominated by gameplay.
+  * jdk.ExecutionSample + jdk.NativeMethodSample say *where* the thread was. Their samples are
+    proportional to time but the sampler cannot keep up when several threads are runnable, so
+    their total is a lower bound.
+  * jdk.ThreadCPULoad says *how much* CPU the thread actually used, per second. That is the
+    denominator: the samples are scaled to it, which keeps the phase split and fixes the
+    absolute seconds.
+  * jdk.ThreadSleep / ThreadPark / JavaMonitorWait / JavaMonitorEnter say what the rest of the
+    window was. The sampler never sees those, because it only samples threads that are running.
+
+The window ends at the first runGameLoop/runTick sample, so a recording that runs until the game
+is closed does not end up dominated by gameplay.
 """
 
 from __future__ import annotations
@@ -33,26 +38,29 @@ import sys
 
 # --- phases -------------------------------------------------------------------------------------
 #
+# Names are matched as the runtime spells them. Forge/Cleanroom code keeps its source names in a
+# production launch, vanilla code does not: `Minecraft.runGameLoop` is `Minecraft.func_71411_J`
+# there, so vanilla methods need both spellings while vanilla classes only need the class name.
+#
 # A sample is attributed to the innermost frame matching a tier-1 rule. Tier 2 and 3 apply only
 # when no tier-1 frame is on the stack, so "preInit spent time inside a transformer" stays preInit
-# with the transformer share reported in its own column, instead of fragmenting the phase.
-#
-# Tier 1: what the launcher was doing.
+# with the transformer share in its own column, instead of fragmenting the phase.
+
 TIER1 = [
     ("model/texture", (
-        "ModelLoader.setupModelRegistry", "ModelBakery.", "ModelLoaderRegistry.",
-        "ModelLoader$", "ModelLoader.loadModel", "ModelLoader.loadBlocks", "ModelLoader.loadItems",
-        "TextureMap.loadTextureAtlas", "Stitcher$", "Stitcher.", "TextureUtil.",
-        "ModelManager.", "BlockModelShapes.", "VariantLoader.", "OBJModel.",
-        "MultiModel.", "ItemModelMesher",
+        "ModelLoader.", "ModelLoaderRegistry.", "ModelBakery.", "ModelManager.",
+        "BlockModelShapes.", "TextureMap.", "TextureUtil.", "Stitcher", "VariantLoader.",
+        "OBJModel.", "MultiModel.", "ItemModelMesher",
     )),
     ("preInit", ("Loader.preinitializeMods",)),
     ("init", ("Loader.initializeMods",)),
     ("postInit", ("Loader.postInitializeMods", "Loader.loadingComplete")),
+    # LoadController is deliberately absent: it dispatches preInit and init too, and being the
+    # innermost frame it would swallow both phases into "construct".
     ("construct", (
-        "Loader.loadMods", "LoadController.", "FMLModContainer.constructMod",
-        "Loader.initializeLoader", "ModAPIManager.", "Loader.sortModList",
-        "Loader.identifyDuplicates", "Loader.setupTestHarness",
+        "Loader.loadMods", "FMLModContainer.constructMod", "Loader.initializeLoader",
+        "ModAPIManager.", "Loader.sortModList", "Loader.identifyDuplicates",
+        "Loader.setupTestHarness",
     )),
     ("discovery", (
         "ModDiscoverer", "LoadIndex", "RecordFile", "JarScan", "ParallelJarParse",
@@ -61,7 +69,6 @@ TIER1 = [
     )),
 ]
 
-# Tier 2: how time was being spent when no phase frame is visible.
 TIER2 = [
     ("transform", (
         "CoreModManager", "DeobfuscationTransformer", "FMLDeobfuscatingRemapper",
@@ -71,16 +78,25 @@ TIER2 = [
     ("class loading", ("ActualClassLoader", "ClassLoader.loadClass", "defineClass")),
 ]
 
-# Tier 3: the coarse context, and the marker that ends the startup window.
 TIER3 = [
     ("client setup", (
-        "FMLClientHandler", "SplashProgress", "Minecraft.startGame", "Minecraft.init",
-        "TextureManager", "ResourcePackRepository", "LanguageManager", "RenderManager",
+        "FMLClientHandler", "SplashProgress", "Minecraft.func_71384_a", "Minecraft.init",
+        "Minecraft.startGame", "TextureManager", "ResourcePackRepository", "LanguageManager",
+        "RenderManager",
     )),
-    ("main loop", ("Minecraft.run", "Minecraft.runGameLoop", "Minecraft.updateDisplay")),
     ("server", ("FMLServerHandler", "IntegratedServer", "DedicatedServer")),
     ("network", ("NetworkDispatcher", "NetHandlerPlay", "io.netty")),
 ]
+
+# Minecraft.run is the root of every client stack, so it has to come last or it would swallow
+# the whole report.
+TIER4 = [
+    ("unclassified", ("Minecraft.func_99999_d", "Minecraft.run")),
+]
+
+# The loops that only exist after the loading screen is gone; this is where the window ends.
+MAIN_LOOP = ("Minecraft.runGameLoop", "Minecraft.func_71411_J", "Minecraft.runTick",
+             "Minecraft.func_71407_l")
 
 # A transformer on the stack is counted as a share of the phase, not as its own phase.
 TRANSFORM_MARKERS = (
@@ -88,11 +104,18 @@ TRANSFORM_MARKERS = (
     "SideTransformer", "TransformerDelegate", "ModAccessTransformer", "CoreModManager",
 )
 
-# Leaf frames that mean "the main loop is waiting for the display", not "the game is working".
+# Leaf frames that mean "waiting for the display", not "working".
 PACING_MARKERS = (
     "Display.swapBuffers", "Display.sync", "SDL_GL_SwapWindow", "nglSwapBuffers",
     "GL11C.nglSwapBuffers", "yield0", "Net.poll", "SDL_PollEvent",
 )
+
+BLOCKING_EVENTS = {
+    "jdk.ThreadSleep": ("sleeping", "time"),
+    "jdk.ThreadPark": ("parking", "duration"),
+    "jdk.JavaMonitorWait": ("waiting", "duration"),
+    "jdk.JavaMonitorEnter": ("blocked", "duration"),
+}
 
 EVENT_HEADER = re.compile(r"^(jdk\.[A-Za-z0-9]+) \{$")
 
@@ -173,6 +196,10 @@ def file_bytes(field: str) -> int:
     return int(float(number) * scale)
 
 
+def percent(field: str) -> float:
+    return float(field.rstrip("%"))
+
+
 def thread_name(fields: dict) -> str:
     for key in ("sampledThread", "eventThread", "thread"):
         if key in fields:
@@ -187,8 +214,8 @@ def frame_name(frame: str) -> str:
 
 
 def estimate_period(events: list[dict], explicit: float | None) -> float:
-    """The sampler is periodic per thread, so the median gap on the busiest thread is the period.
-    Reading it back beats trusting the settings file, which the recording does not echo."""
+    """The period the sampler actually achieved, read back from the busiest thread: the recording
+    does not echo the settings file, and a wrong period would skew every second in the report."""
     if explicit:
         return explicit
     by_thread = collections.defaultdict(list)
@@ -205,7 +232,7 @@ def estimate_period(events: list[dict], explicit: float | None) -> float:
 
 def phase_of(frames: list[str]) -> tuple[str, bool]:
     transformed = any(marker in frame for frame in frames for marker in TRANSFORM_MARKERS)
-    for tier in (TIER1, TIER2, TIER3):
+    for tier in (TIER1, TIER2, TIER3, TIER4):
         for frame in frames:  # innermost first
             for name, markers in tier:
                 if any(marker in frame for marker in markers):
@@ -221,53 +248,57 @@ def is_pacing(frame: str) -> bool:
     return any(marker in frame for marker in PACING_MARKERS)
 
 
-def load(path: str, depth: int) -> tuple[list[dict], list[dict], float]:
+def in_main_loop(frames: list[str]) -> bool:
+    return any(marker in frame for frame in frames for marker in MAIN_LOOP)
+
+
+def load_sites(path: str, depth: int) -> tuple[list[dict], list[dict], float]:
     java = jfr_print(path, "jdk.ExecutionSample", depth)
     native = jfr_print(path, "jdk.NativeMethodSample", depth)
     for event, kind in [(e, "java") for e in java] + [(e, "native") for e in native]:
         event["time"] = seconds(event["fields"]["startTime"])
         event["thread"] = thread_name(event["fields"])
         event["phase"], event["transformed"] = phase_of(event["frames"])
-        event["state"] = event["fields"].get("state", '"STATE_RUNNABLE"').strip('"')
-        event["kind"] = kind
         event["pacing"] = bool(event["frames"]) and is_pacing(event["frames"][0])
+        event["main_loop"] = in_main_loop(event["frames"])
+        event["kind"] = kind
     return java, native, estimate_period(java + native, None)
 
 
-# --- report --------------------------------------------------------------------------------------
-
-BLOCKING_EVENTS = {
-    "jdk.ThreadSleep": ("sleeping", "time"),
-    "jdk.ThreadPark": ("parking", "duration"),
-    "jdk.JavaMonitorWait": ("waiting", "duration"),
-    "jdk.JavaMonitorEnter": ("blocked", "duration"),
-}
-
-
-def blocking_events(path: str, thread: str) -> list[dict]:
-    """The thread's off-CPU time, from the events that record it. The sampler cannot see these: it
-    only ever produces samples for threads that are running."""
+def off_cpu(path: str, thread: str) -> list[dict]:
+    """The thread's blocking events. The sampler cannot see these: it only samples threads that
+    are running, so without them the time would silently go missing."""
     out = []
     for event_name, (label, field) in BLOCKING_EVENTS.items():
-        for event in jfr_print(path, event_name, 0):
+        for event in jfr_print(path, event_name, 8):
             if thread_name(event["fields"]) != thread:
                 continue
             out.append({
                 "time": seconds(event["fields"]["startTime"]),
                 "seconds": millis(event["fields"].get(field, "0 ms")) / 1000,
                 "label": label,
+                "frames": event["frames"],
             })
     return out
 
 
-def unsampled(missing: int, total: int, period: float) -> str:
-    return (f"{'unsampled':26} {missing * period / 1000:6.2f} s "
-            f"{100 * missing / max(1, total):5.1f}%")
+def cpu_load(path: str, thread: str, start: float, cut: float) -> float | None:
+    """CPU seconds of the thread in the window, from the OS's thread clocks."""
+    events = jfr_print(path, "jdk.ThreadCPULoad", 0)
+    total = 0.0
+    seen = False
+    for event in events:
+        if thread_name(event["fields"]) != thread:
+            continue
+        if not (start <= seconds(event["fields"]["startTime"]) < cut):
+            continue
+        total += (percent(event["fields"].get("user", "0%"))
+                  + percent(event["fields"].get("system", "0%"))) / 100
+        seen = True
+    return total if seen else None
 
 
-def human(value: float) -> str:
-    return f"{value:6.2f} s"
-
+# --- report --------------------------------------------------------------------------------------
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
@@ -281,7 +312,7 @@ def main() -> int:
     parser.add_argument("--period", type=float, help="sampling period in ms (default: measured)")
     args = parser.parse_args()
 
-    java, native, period = load(args.recording, args.depth)
+    java, native, period = load_sites(args.recording, args.depth)
     if args.period:
         period = args.period
     if not java and not native:
@@ -292,102 +323,123 @@ def main() -> int:
     end = max(e["time"] for e in every)
     per_thread = collections.Counter(e["thread"] for e in every)
     main_thread = args.thread or per_thread.most_common(1)[0][0]
-    mine = [e for e in every if e["thread"] == main_thread]
 
-    # Startup ends at the first main-loop sample on the main thread.
-    loop_start = [e["time"] for e in mine if e["phase"] == "main loop"]
-    cut = min(loop_start) if loop_start else end
+    mine_all = [e for e in every if e["thread"] == main_thread]
+    loop = [e["time"] for e in mine_all if e["main_loop"]]
+    cut = min(loop) if loop else end
     window = cut - start
 
-    def within(events: list[dict]) -> list[dict]:
-        return [e for e in events if e["time"] < cut]
-
-    mine = within(mine)
+    mine = [e for e in mine_all if e["time"] < cut]
+    blocks = [b for b in off_cpu(args.recording, main_thread) if start <= b["time"] < cut]
+    blocked = collections.defaultdict(float)
+    for block in blocks:
+        blocked[block["label"]] += block["seconds"]
 
     print(f"# {args.recording}")
     print(f"# {len(java)} java + {len(native)} native samples at {period:g} ms, "
           f"{len(per_thread)} threads, {end - start:.1f} s recorded")
     print(f"# startup window: 0.0 s -> {window:.1f} s "
-          f"({'first main-loop sample' if loop_start else 'end of recording, no main loop seen'})")
-    print(f"# main thread: {main_thread!r} ({len(mine)} samples)")
+          f"({'first runGameLoop sample' if loop else 'end of recording, main loop never seen'})")
+    print(f"# main thread: {main_thread!r}")
     print()
 
-    # --- composition, the headline ------------------------------------------------------------
-    # The sampler only produces samples for threads that are running, so time off CPU has to come
-    # from the events that record it: ThreadSleep, ThreadPark, JavaMonitorEnter, JavaMonitorWait.
-    cpu = [e for e in mine if not e["pacing"]]
-    pacing = [e for e in mine if e["pacing"]]
-    blocks = [b for b in blocking_events(args.recording, main_thread) if start <= b["time"] < cut]
-    blocking: dict[str, float] = collections.defaultdict(float)
-    for block in blocks:
-        blocking[block["label"]] += block["seconds"]
+    # --- composition ---------------------------------------------------------------------------
+    sampled_cpu = len(mine) * period / 1000
+    load = cpu_load(args.recording, main_thread, start, cut)
+    if load is not None:
+        on_cpu = load
+        source = "jdk.ThreadCPULoad"
+    else:
+        # No CPU-load events: assume the thread was runnable whenever it was not blocked.
+        on_cpu = max(0.0, window - sum(blocked.values()))
+        source = "window minus blocking events"
 
     print(f"## composition of {window:.1f} s")
-    parts = [("on CPU", len(cpu) * period / 1000), ("frame pacing", len(pacing) * period / 1000)]
-    parts.extend(sorted(blocking.items(), key=lambda kv: -kv[1]))
+    parts = [("on CPU", on_cpu)] + sorted(blocked.items(), key=lambda kv: -kv[1])
     accounted = sum(value for _, value in parts)
-    parts.append(("unsampled", max(0.0, window - accounted)))
+    parts.append(("not attributed", max(0.0, window - accounted)))
     for label, value in parts:
         share = 100 * value / max(window, 0.001)
         print(f"   {label:26} {value:6.2f} s {share:5.1f}% {'#' * int(share / 2)}")
-    print(f"   ({len(mine)} samples at {period:g} ms, {len(java)} java + {len(native)} native recorded)")
+    print(f"   on-CPU time from {source}; {len(mine)} samples = {sampled_cpu:.2f} s "
+          f"(sampling yield {100 * sampled_cpu / max(on_cpu, 0.001):.0f}%)")
+    print(f"   the phase split below is scaled to the {on_cpu:.2f} s of CPU time")
     print()
 
     # --- CPU by phase --------------------------------------------------------------------------
-    by_phase = collections.Counter(e["phase"] for e in cpu)
-    print(f"## on-CPU time by phase ({len(cpu) * period / 1000:.2f} s)")
+    scale = on_cpu / sampled_cpu if sampled_cpu else 0.0
+    by_phase = collections.Counter(e["phase"] for e in mine)
+    print(f"## on-CPU time by phase ({on_cpu:.2f} s)")
     for name, count in by_phase.most_common():
         span = [e["time"] for e in mine if e["phase"] == name]
-        transformed = sum(1 for e in cpu if e["phase"] == name and e["transformed"])
-        print(f"   {name:16} {count * period / 1000:6.2f} s  "
-              f"{100 * count / len(cpu):5.1f}%  "
+        transformed = sum(1 for e in mine if e["phase"] == name and e["transformed"])
+        print(f"   {name:16} {count * period / 1000 * scale:6.2f} s  "
+              f"{100 * count / max(1, len(mine)):5.1f}%  "
               f"window {min(span) - start:5.1f}-{max(span) - start:5.1f}s  "
               f"transform {100 * transformed / max(1, count):3.0f}%")
     print()
 
     # --- leaves --------------------------------------------------------------------------------
-    print("## top frames per phase (java + native, main thread, startup window)")
-    for name, count in collections.Counter(e["phase"] for e in mine).most_common():
-        elapsed = count * period / 1000
-        if elapsed < 0.05:
+    print("## top frames per phase (java + native, main thread)")
+    for name, count in by_phase.most_common():
+        if count * period / 1000 * scale < 0.05:
             continue
         leaves = collections.Counter(leaf_of(e["frames"]) for e in mine if e["phase"] == name)
-        print(f"   {name}  ({elapsed:.2f} s)")
+        print(f"   {name}  ({count * period / 1000 * scale:.2f} s)")
         for leaf, hits in leaves.most_common(args.leaf):
-            print(f"      {hits * period / 1000:6.2f} s  {leaf}")
+            print(f"      {hits * period / 1000 * scale:6.2f} s  {leaf}")
     print()
+
+    # --- off cpu -------------------------------------------------------------------------------
+    if blocks:
+        print("## off-CPU, by label and site")
+        for label in sorted(blocked, key=lambda k: -blocked[k]):
+            print(f"   {label}  ({blocked[label]:.2f} s)")
+            sites = collections.Counter()
+            for block in blocks:
+                if block["label"] == label and block["frames"]:
+                    sites[leaf_of(block["frames"])] += block["seconds"]
+            for site, value in sites.most_common(4):
+                print(f"      {value:6.2f} s  {site}")
+        print()
 
     # --- parallelism ---------------------------------------------------------------------------
     threads = [t for t, _ in per_thread.most_common(7)]
-    phases = [n for n, _ in collections.Counter(e["phase"] for e in within(every)).most_common()]
+    phases = [n for n, _ in collections.Counter(e["phase"] for e in every).most_common()]
     width = max((len(n) for n in phases), default=8)
     print("## every thread, by phase (all samples in the startup window)")
     print("   " + " " * width + "".join(f"{t[:13]:>14}" for t in threads))
     for name in phases:
         row = f"   {name:{width}}"
         for thread in threads:
-            hits = sum(1 for e in within(every) if e["thread"] == thread and e["phase"] == name)
+            hits = sum(1 for e in every
+                       if e["thread"] == thread and e["phase"] == name and e["time"] < cut)
             row += f"{hits * period / 1000:13.2f}s"
         print(row)
-    busy_threads = sum(1 for t in threads if t != main_thread and
-                       sum(1 for e in within(every) if e["thread"] == t) * period / 1000 > 0.2)
-    print(f"   {busy_threads} other thread(s) with more than 0.2 s in the window")
+    other_busy = sum(1 for t in threads if t != main_thread and
+                     sum(1 for e in every if e["thread"] == t and e["time"] < cut)
+                     * period / 1000 > 0.2)
+    print(f"   {other_busy} other thread(s) with more than 0.2 s in the window")
     print()
 
     # --- gc and io -----------------------------------------------------------------------------
-    gc = within([dict(e, time=seconds(e["fields"]["startTime"]))
-                 for e in jfr_print(args.recording, "jdk.GCPhasePause", 0)])
+    gc = [dict(e, time=seconds(e["fields"]["startTime"]))
+          for e in jfr_print(args.recording, "jdk.GCPhasePause", 0)]
+    gc = [e for e in gc if start <= e["time"] < cut]
     if gc:
         total = sum(millis(e["fields"].get("duration", "0 ms")) for e in gc)
         print(f"## GC: {len(gc)} pauses, {total:.0f} ms total, {total / len(gc):.1f} ms average")
     for event, label in (("jdk.FileRead", "read"), ("jdk.FileWrite", "write")):
-        io = within([dict(e, time=seconds(e["fields"]["startTime"]))
-                     for e in jfr_print(args.recording, event, 0)])
+        io = [dict(e, time=seconds(e["fields"]["startTime"]))
+              for e in jfr_print(args.recording, event, 0)]
+        io = [e for e in io if start <= e["time"] < cut]
         if io:
             total = sum(millis(e["fields"].get("duration", "0 ms")) for e in io)
-            amount = sum(file_bytes(e["fields"].get("bytesRead", e["fields"].get("bytesWritten", "0 bytes")))
+            amount = sum(file_bytes(e["fields"].get("bytesRead",
+                                                     e["fields"].get("bytesWritten", "0 bytes")))
                          for e in io)
-            print(f"## file {label}: {len(io)} events, {total / 1000:.2f} s in the call, {amount / 1e6:.1f} MB")
+            print(f"## file {label}: {len(io)} events, {total / 1000:.2f} s in the call, "
+                  f"{amount / 1e6:.1f} MB")
     print()
 
     # --- timeline ------------------------------------------------------------------------------
@@ -400,16 +452,18 @@ def main() -> int:
             if not chunk:
                 continue
             dominant = collections.Counter(e["phase"] for e in chunk).most_common(1)[0][0]
-            cpu_s = sum(1 for e in chunk if e["state"] == "STATE_RUNNABLE" and not e["pacing"]) * period / 1000
-            pace_s = sum(1 for e in chunk if e["pacing"]) * period / 1000
+            cpu_s = len(chunk) * period / 1000 * scale
             idle_s = sum(b["seconds"] for b in blocks if lo <= b["time"] - start < hi)
-            print(f"   t+{lo:4d}s  {dominant:16} cpu {cpu_s:5.2f}s  pacing {pace_s:5.2f}s  idle {idle_s:5.2f}s")
+            pace_s = sum(1 for e in chunk if e["pacing"]) * period / 1000 * scale
+            print(f"   t+{lo:4d}s  {dominant:16} cpu {cpu_s:5.2f}s  pacing {pace_s:5.2f}s"
+                  f"  idle {idle_s:5.2f}s")
         print()
 
     # --- classes -------------------------------------------------------------------------------
     if args.classes:
-        loads = within([dict(e, time=seconds(e["fields"]["startTime"]))
-                        for e in jfr_print(args.recording, "jdk.ClassLoad", args.depth)])
+        loads = [dict(e, time=seconds(e["fields"]["startTime"]))
+                 for e in jfr_print(args.recording, "jdk.ClassLoad", args.depth)]
+        loads = [e for e in loads if start <= e["time"] < cut]
         if loads:
             print(f"## class loading: {len(loads)} classes defined in the window")
 
@@ -425,7 +479,8 @@ def main() -> int:
                 for e in loads)
             print("   by loader: " + ", ".join(f"{k} {v}" for k, v in loaders.most_common(4)))
             print("   by first caller outside the JDK:")
-            for leaf, hits in collections.Counter(caller(e["frames"]) for e in loads if e["frames"]).most_common(10):
+            for leaf, hits in collections.Counter(
+                    caller(e["frames"]) for e in loads if e["frames"]).most_common(10):
                 print(f"      {hits:6d}  {leaf}")
             per_second = collections.Counter(int(e["time"] - start) for e in loads)
             peak, hits = per_second.most_common(1)[0]

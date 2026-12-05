@@ -24,20 +24,24 @@ tools/jfr-startup.py /tmp/startup.jfr --timeline 0   # no per-second timeline
 
 What the output means:
 
-* **composition** — the window is split into `on CPU`, `frame pacing` (a leaf of
-  `Display.swapBuffers` / `Display.sync` / `SDL_GL_SwapWindow` / `yield0` / `Net.poll`, i.e. the
-  loading screen waiting for vsync), and the off-CPU states `sleeping` / `parking` / `waiting` /
-  `blocked`, plus whatever is left as `unsampled` (mostly the gap between JVM start and the
-  sampler starting). These add up to the window.
-
-  The sampler only ever samples threads that are running, so off-CPU time is taken from
-  `jdk.ThreadSleep`, `jdk.ThreadPark`, `jdk.JavaMonitorWait` and `jdk.JavaMonitorEnter`; without
-  those the same time would silently appear as `unsampled`.
-* **on-CPU time by phase** — CPU only, so it does not double count a phase that spent its time
-  waiting. `transform` is the share of that phase's CPU that was inside a class transformer.
+* **composition** — the window is split into `on CPU` and the off-CPU states `sleeping` /
+  `parking` / `waiting` / `blocked`. On-CPU time comes from `jdk.ThreadCPULoad` (the OS's thread
+  clocks), which is why it is a real number and not `samples * period`: the method sampler drops
+  most of its ticks once several threads are runnable at once, so a raw sample count under-reports
+  by 20-30% on a real startup. The phase split is then scaled onto that measured CPU time.
+* **off-CPU, by label and site** — where the thread slept, parked, waited or blocked, with the
+  leaf frame of each event, because "the main thread slept 12 s" is only useful with the call site.
+* **on-CPU time by phase** — `transform` is the share of that phase's CPU that was inside a class
+  transformer.
 * **every thread, by phase** — anything besides the main thread above 0.2 s is parallel work:
   parallel jar parsing, the splash thread, the integrated server, resource reload workers.
 * **GC / file read / file write** are taken from their own events, not inferred from samples.
+
+Phases are matched by frame name as the runtime spells it. Forge/Cleanroom code keeps its source
+names in a production launch, vanilla code does not (`Minecraft.runGameLoop` is
+`Minecraft.func_71411_J`), so the marker table carries both spellings for vanilla methods and only
+the class name for vanilla classes. If a phase shows up as `other` or `unclassified` with real
+time in it, the top frames under it say which marker is missing.
 
 Sampling: 5 ms for both the Java and the native method sampler. The two are complementary — a
 thread in Java produces `jdk.ExecutionSample`, a thread inside a native method produces
